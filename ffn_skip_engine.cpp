@@ -1,6 +1,6 @@
 // CPU engine for squared-ReLU transformers stored as Q4_K GGUF: dead-column skipping, early termination, two-pass output layer.
 // x86 with AVX-512; links against ggml from llama.cpp. See README.md in this folder.
-// Key DDR5 / Zen 4 optimizations tested directly against llama-bench and unmodified e7_engine:
+// Key DDR5 / Zen 4 optimizations tested directly against llama-bench and an earlier version of this engine:
 //   1. Parallelized serial sections: Q8_K block-parallel from_float (d=3072 & ff=9216), parallel
 //      lut_prep_groups (96 groups), parallel RoPE, parallel head FWHT + LUT, AVX-512 layer_norm & attn.
 //   2. MADV_HUGEPAGE (2 MiB huge pages) on GGUF weights + custom tables + parallel first-touch init.

@@ -1,12 +1,15 @@
 # Result files
 
-Every number in the [note](../README.md) comes from a file in this folder, with one exception: the measurements on Recurloop in its last section, whose scripts and files are in the [repository of the cache note](https://github.com/aim-do/recurloop-inference-audit/blob/main/results/README.md).
+Every number in the [note](../README.md) comes from a file in this folder, with one exception: the measurements on Recurloop in the section [Would this help a looped model?](../README.md#would-this-help-a-looped-model), whose scripts and files are in the [repository of the companion note](https://github.com/aim-do/recurloop-inference-audit/blob/main/results/README.md).
+
+`python3 check_results.py`, from the repository root, recomputes the numbers of the note from these files.
 
 | Claim | File and key |
 |---|---|
-| Speeds on the three servers | `recorded/xeon_8562y_plus.json`, key `part1_cpu_mt_equal_d64/summary`; `recorded/epyc_9354.json`, key `medians_tok_per_s`; `recorded/xeon_8470.json`, key `part1_cpu_alternating_d64` |
+| Speeds on the three servers | `recorded/xeon_8562y_plus.json`, key `part1_cpu_mt_equal_d64/summary`; `recorded/epyc_9354.json`, keys `medians_tok_per_s` and `rounds`; `recorded/xeon_8470.json`, key `part1_cpu_alternating_d64/summary` |
 | Intervals on the third server | `recorded/xeon_8470.json`, key `part1_cpu_alternating_d64/paired_ratios_95ci` |
 | Loss of the three modes and of llama.cpp, per sequence; llama.cpp down the quantisation ladder | `recorded/xeon_8562y_plus.json`, key `part2_16k_pareto` |
+| Dense and column-skipping paths on eight sequences | `recorded/epyc_9354.json`, keys `nll_checks/e8_dense` and `nll_checks/e8_skipdown` |
 | Phase times | `recorded/xeon_8562y_plus.json`, key `part1_cpu_mt_equal_d64/e8_phase_medians`; `recorded/epyc_9354.json`, key `median_phases`; `recorded/xeon_8470.json`, key `part1_cpu_alternating_d64/summary/*/phase_medians` |
 | llama.cpp measured twice on the first server | `recorded/xeon_8562y_plus.json`, keys `part1_cpu_mt_equal_d64/summary/llama_Minitron_Q4KM_d64` and `part1_cpu_mt_equal_d64/quant_ladder_tok_s_d64/Q4_K_M` |
 | The engine rebuilt and re-run from this repository | `reproduced_4core/`, written by `run_checks.sh` |
