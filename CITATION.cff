@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: Kamovich
     given-names: Alexander
-version: "1.0"
+version: "0.1"
 license: MIT
 repository-code: "https://github.com/aim-do/ffn-skip-engine"
 url: "https://github.com/aim-do/ffn-skip-engine"
