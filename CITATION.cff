@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "How early can we skip a feed-forward row? A CPU engine for squared-ReLU models in Q4_K GGUF"
+type: software
+authors:
+  - family-names: Kamovich
+    given-names: Aliaksandr
+    affiliation: Ultimamind SRL
+version: "1.0"
+license: MIT
+repository-code: "https://github.com/aim-do/ffn-skip-engine"
+url: "https://github.com/aim-do/ffn-skip-engine"
+abstract: >-
+  A CPU engine for language models whose feed-forward layers use a squared ReLU, stored as Q4_K
+  GGUF. It does not read the weights of units that are exactly zero: dead columns of the second
+  feed-forward matrix, a two-pass output layer, and early termination in the first matrix decided
+  from the top bit of each stored weight code. The repository holds the engine, a note on what
+  each part bought on Minitron-4B, and the recorded result files.
+keywords:
+  - GGUF
+  - CPU inference
+  - quantization
+  - activation sparsity
+  - llama.cpp
