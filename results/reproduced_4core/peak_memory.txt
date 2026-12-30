@@ -1,0 +1,5 @@
+Peak resident memory of the engine process, one run per mode (speed benchmark: 64 prompt tokens, 64 generated, 4 threads).
+Minitron-4B-Base Q4_K_M, file size 2.51 GiB; measured with getrusage on a 4-core Xeon.
+dense                                  exit 0  peak 2.59 GiB  (ENGINE_BENCH mode=dense+dense threads=4 n_prompt=64 n_gen=64)
+dead columns + two-pass output layer   exit 0  peak 3.47 GiB  (ENGINE_BENCH mode=skipdown+two2 threads=4 n_prompt=64 n_gen=64)
+all three, with early termination      exit 0  peak 3.64 GiB  (ENGINE_BENCH mode=skipdown+two2 threads=4 n_prompt=64 n_gen=64)

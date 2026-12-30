@@ -1,0 +1,4 @@
+ENGINE load_s=1.8 mode=skipdown head=two2 threads=4 avx512=1 sched=static dt_selfcheck=2.68e-07
+ENGINE head build_s=2.8 bpw=2 candidates=5120 first_pass_mib=188.5
+ENGINE head selfcheck=ok bpw=2 c=1.08617 b=-0.03420
+ENGINE_BENCH mode=skipdown+two2 threads=4 n_prompt=8 n_gen=4 seconds=0.3783 tok_per_s=10.574 ms_per_tok=94.571 ms_emb=0.005 ms_proj=31.284 ms_attn=0.399 ms_ffn_up=36.028 ms_ffn_down=15.091 ms_head=10.581 ms_other=0.680 live=0.1253 cand=5200.0 busy_up1=0.000 busy_up2=0.000 busy_down=12.246 busy_head1=7.267 busy_head2=0.805 busy_proj=24.837 busy_up_dense=29.444 busy_down_dense=0.000 busy_head_dense=0.000 busy_attn=0.194 pf=4 sched=static

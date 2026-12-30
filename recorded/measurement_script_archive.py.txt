@@ -1,0 +1,1276 @@
+# ARCHIVE, KEPT AS TEXT. DO NOT RUN.
+# This is the script that produced the recorded results of the first server (results/recorded/xeon_8562y_plus.json).
+# It is tied to a rented machine: it builds llama.cpp, downloads nine GGUF files and several models into /workspace,
+# and in its original form deleted its download folders. Those two deletions are disabled above their "ARCHIVE" marks,
+# and three comments were reworded; nothing else was changed, and the script was not run in this form.
+# Its byte-count function was corrected after the stored result file had been written; see results/README.md.
+# Names such as "e8", "Stage 10A", "gemini_e8_engine" and "e8_gemini_ddr5_engine.cpp" are working labels of the
+# experiments; the engine is ../ffn_skip_engine.cpp. To repeat the engine's part of these runs use ../run_checks.sh.
+"""Stage 10A — Track 1 Closing Suite (author: gemini-review, 2026-12-03).
+
+Addresses every open gap in Track 1 (ready-made models + CPU engine e8):
+  Part 1 (Equal-Footing CPU Speed on Verified DDR5 AVX-512):
+    - STRICTLY identical taskset (NUMA node 0) + identical threads for BOTH llama-bench & e8!
+    - STRICTLY equal context depth:
+        * t=1: -d 8 -p 0 -n 32 (llama-bench) vs --n-prompt 8 --n-gen 32 (e8)
+        * t=N: -d 64 -p 0 -n 64 (llama-bench) vs --n-prompt 64 --n-gen 64 (e8), 6 alternating rounds
+        * plus matched -p 0 -n 64 check
+    - Compares Minitron-4B-Base-Q4_K_M (llama-bench vs e8_dense vs e8_skip_two2_2pct vs
+      e8_full_two2_2pct vs e8_full_two2_4pct) directly against:
+        * Modern 3B peers in llama-bench: Qwen2.5-3B-Q4_K_M & Llama-3.2-3B-Instruct-Q4_K_M
+        * Full Minitron-4B GGUF quantization ladder: Q2_K, IQ3_M, Q3_K_L, Q4_K_M, Q5_K_M, Q6_K, Q8_0
+  Part 2 (Large-Sample 16,384-Token NLL + Quantization Pareto Curve, Paired SE):
+    - 64 sequences x 256 tokens (32 held-out C4 + 32 held-out WikiText-2 = 16,384 tokens!),
+      calibrated strictly on DISJOINT C4+WT2 training tokens.
+    - Exact per-sequence NLL via native libllama (gguf_exact_nll) for ALL 7 GGUF quants
+      (Q2_K, IQ3_M, Q3_K_L, Q4_K_M, Q5_K_M, Q6_K, Q8_0) AND via e8 engine binary for
+      e8_dense, e8_skip_two2_2pct, e8_full_two2_2pct, e8_full_two2_4pct, e8_full_two1_20.
+    - ONE unified byte-counting rule: W_down & W_o scale tables ALWAYS counted as read in full!
+  Part 3 (GPU 6-Benchmark Accuracy Comparison — Minitron-4B vs Qwen2.5-3B vs Llama-3.2-3B-Instruct):
+    - ARC-Easy, ARC-Challenge, PIQA, HellaSwag, WinoGrande, BoolQ (300 items each = 1,800 items/model!)
+    - Evaluates Minitron-4B-Base (BF16 exact + Q4_K_M-sim + Q4_K_M + full e8 tricks),
+      Qwen2.5-3B (Base), and Llama-3.2-3B-Instruct on the exact same 1,800 items!
+  Part 4 (Second Model Joint Stack — OPT-6.7B, ReLU, 16,384 mixed C4+WT2 tokens):
+    - BF16 vs Q4_K-sim vs Q4_K + skip-down vs Q4_K + abort + skip-down + 2-bit Hadamard head (2% & 4%),
+      exact paired SE and the EXACT SAME unified byte-counting rule!
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import time
+from typing import Any, Dict, List, Sequence, Tuple
+
+WORK = "/workspace/stage10a"
+LLAMA_COMMIT = "483cab3dd913fffcce1ce86edeb3617a7672936f"
+MINITRON_ID = "nvidia/Minitron-4B-Base"
+MINITRON_GGUF_REPO = "bartowski/Minitron-4B-Base-GGUF"
+
+QUANT_GGUFS = [
+    ("Q8_0", "Minitron-4B-Base-Q8_0.gguf"),
+    ("Q6_K", "Minitron-4B-Base-Q6_K.gguf"),
+    ("Q5_K_M", "Minitron-4B-Base-Q5_K_M.gguf"),
+    ("Q4_K_M", "Minitron-4B-Base-Q4_K_M.gguf"),
+    ("Q3_K_L", "Minitron-4B-Base-Q3_K_L.gguf"),
+    ("IQ3_M", "Minitron-4B-Base-IQ3_M.gguf"),
+    ("Q2_K", "Minitron-4B-Base-Q2_K.gguf"),
+]
+
+PEER_GGUFS = [
+    ("Qwen2.5-3B-Q4_K_M", "bartowski/Qwen2.5-3B-GGUF", "Qwen2.5-3B-Q4_K_M.gguf"),
+    ("Llama-3.2-3B-Inst-Q4_K_M", "bartowski/Llama-3.2-3B-Instruct-GGUF", "Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
+]
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def save_json(path: str, obj: Dict[str, Any]) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+def sh(cmd: Sequence[str], timeout: int = 2400, cwd: str | None = None, env: Dict[str, str] | None = None) -> Tuple[int, str]:
+    p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def cpu_info() -> Dict[str, Any]:
+    _, out = sh(["lscpu"], 30)
+    info: Dict[str, Any] = {}
+    for line in out.splitlines():
+        if ":" in line:
+            k, v = [x.strip() for x in line.split(":", 1)]
+            if k in ("Model name", "Socket(s)", "Core(s) per socket", "Thread(s) per core", "L3 cache", "NUMA node(s)"):
+                info[k] = v
+    flags = ""
+    if os.path.exists("/proc/cpuinfo"):
+        txt = open("/proc/cpuinfo", encoding="utf-8", errors="ignore").read()
+        m = re.search(r"^flags\s*:\s*(.*)$", txt, re.M)
+        if m:
+            flags = m.group(1)
+    for fl in ("avx2", "avx512f", "avx512bw", "avx512vl", "avx512_vnni", "f16c"):
+        info[fl] = fl in flags.split()
+    info["nproc"] = os.cpu_count() or 1
+    quota = None
+    if os.path.exists("/sys/fs/cgroup/cpu.max"):
+        parts = open("/sys/fs/cgroup/cpu.max").read().strip().split()
+        if len(parts) == 2 and parts[0] != "max":
+            quota = float(parts[0]) / float(parts[1])
+    elif os.path.exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"):
+        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
+        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
+        if q > 0 and p > 0:
+            quota = q / p
+    info["cgroup_cpu_quota"] = round(quota, 2) if quota else None
+    info["effective_cpus"] = max(1, int(quota)) if quota else info["nproc"]
+    node0_cpus = None
+    if os.path.exists("/sys/devices/system/node/node0/cpulist"):
+        raw_cl = open("/sys/devices/system/node/node0/cpulist").read().strip()
+        node0_cpus = raw_cl.split(",")[0] if raw_cl else None
+    info["node0_phys_cpus"] = node0_cpus
+    info["has_taskset"] = shutil.which("taskset") is not None
+    return info
+
+
+def parse_kv(line: str) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    for tok in line.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            try:
+                d[k] = float(v) if ("." in v or "e" in v.lower()) else int(v)
+            except Exception:
+                d[k] = v
+    return d
+
+
+def parse_bench(out: str) -> List[Dict[str, Any]]:
+    idx = out.find("[")
+    if idx < 0:
+        return []
+    return json.loads(out[idx:])
+
+
+def paired_stats(a: List[float], b: List[float]) -> Dict[str, float]:
+    diffs = [x - y for x, y in zip(a, b)]
+    n = len(diffs)
+    mean = sum(diffs) / max(1, n)
+    var = sum((d - mean) ** 2 for d in diffs) / max(1, n - 1) if n > 1 else 0.0
+    se = math.sqrt(var / max(1, n))
+    return {"mean_diff": round(mean, 6), "se": round(se, 6), "ci95": round(1.96 * se, 6), "n_seqs": n}
+
+
+def build_binaries(n_eff: int, work_src_dir: str) -> Dict[str, str]:
+    src = os.path.join(WORK, "llama.cpp")
+    os.makedirs(src, exist_ok=True)
+    if not os.path.exists(os.path.join(src, ".git")):
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "remote", "add", "origin", "https://github.com/ggml-org/llama.cpp"],
+            ["git", "fetch", "-q", "--depth", "1", "origin", LLAMA_COMMIT],
+            ["git", "checkout", "-q", "FETCH_HEAD"],
+        ):
+            rc, out = sh(cmd, 600, cwd=src)
+            assert rc == 0, (cmd, out[-600:])
+
+    t0 = time.time()
+    rc, out = sh(
+        ["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+         "-DGGML_CUDA=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DGGML_NATIVE=ON"],
+        600, cwd=src,
+    )
+    assert rc == 0, out[-1500:]
+    rc, out = sh(["cmake", "--build", "build", "--target", "llama-bench", "llama", "-j", str(max(2, n_eff))], 1800, cwd=src)
+    assert rc == 0, out[-2000:]
+
+    # Build e8_gemini_ddr5_engine
+    e8_dir = os.path.join(WORK, "e8")
+    os.makedirs(e8_dir, exist_ok=True)
+    shutil.copy(os.path.join(work_src_dir, "e8_gemini_ddr5_engine.cpp"), os.path.join(e8_dir, "e8_gemini_ddr5_engine.cpp"))
+    shutil.copy(os.path.join(work_src_dir, "e8_CMakeLists.txt"), os.path.join(e8_dir, "CMakeLists.txt"))
+    rc, out = sh(["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                  "-DGGML_NATIVE=ON", "-DGGML_DIR=" + os.path.join(src, "ggml")], 600, cwd=e8_dir)
+    assert rc == 0, out[-1500:]
+    rc, out = sh(["cmake", "--build", "build", "--target", "gemini_e8_engine", "-j", str(max(2, n_eff))], 1800, cwd=e8_dir)
+    assert rc == 0, out[-2500:]
+
+    # Dynamically inspect llama.h at LLAMA_COMMIT to compile exact libllama NLL evaluator with 100% API compatibility
+    llama_h = open(os.path.join(src, "include", "llama.h"), encoding="utf-8", errors="ignore").read()
+    use_model_load = "llama_model_load_from_file(" in llama_h
+    use_init_from_model = "llama_init_from_model(" in llama_h
+    use_vocab_n = "llama_vocab_n_tokens(" in llama_h
+    use_mem_clear = "llama_memory_clear(" in llama_h
+    use_kv_self_clear = "llama_kv_self_clear(" in llama_h
+    log(f"llama.h API probe: model_load={use_model_load} init_from_model={use_init_from_model} vocab_n={use_vocab_n} mem_clear={use_mem_clear} kv_self_clear={use_kv_self_clear}")
+
+    load_call = "llama_model_load_from_file(model_path.c_str(), mparams)" if use_model_load else "llama_load_model_from_file(model_path.c_str(), mparams)"
+    ctx_call = "llama_init_from_model(model, cparams)" if use_init_from_model else "llama_new_context_with_model(model, cparams)"
+    nvocab_call = "llama_vocab_n_tokens(llama_model_get_vocab(model))" if use_vocab_n else "llama_n_vocab(model)"
+    if use_mem_clear:
+        clear_call = "llama_memory_clear(llama_get_memory(ctx), true);"
+    elif use_kv_self_clear:
+        clear_call = "llama_kv_self_clear(ctx);"
+    else:
+        clear_call = "llama_kv_cache_clear(ctx);"
+    free_model = "llama_model_free(model);" if use_model_load else "llama_free_model(model);"
+
+    nll_cpp = f"""
+#include "llama.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+
+int main(int argc, char ** argv) {{
+    std::string model_path, tok_path;
+    int threads = 8;
+    for (int i = 1; i < argc; ++i) {{
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc) tok_path = argv[++i];
+        else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+    }}
+    FILE * f = fopen(tok_path.c_str(), "rb");
+    if (!f) {{ fprintf(stderr, "Cannot open tokens\\n"); return 1; }}
+    int32_t n_seqs = 0;
+    if (fread(&n_seqs, 4, 1, f) != 1) return 1;
+    std::vector<std::vector<int32_t>> seqs(n_seqs);
+    int max_len = 0;
+    for (int s = 0; s < n_seqs; ++s) {{
+        int32_t len = 0;
+        if (fread(&len, 4, 1, f) != 1) return 1;
+        seqs[s].resize(len);
+        if (fread(seqs[s].data(), 4, len, f) != (size_t) len) return 1;
+        max_len = std::max(max_len, (int) len);
+    }}
+    fclose(f);
+
+    llama_backend_init();
+    llama_model_params mparams = llama_model_default_params();
+    llama_model * model = {load_call};
+    if (!model) {{ fprintf(stderr, "Failed to load model\\n"); return 2; }}
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = max_len + 16;
+    cparams.n_batch = max_len + 16;
+    cparams.n_ubatch = max_len + 16;
+    cparams.n_threads = threads;
+    cparams.n_threads_batch = threads;
+    llama_context * ctx = {ctx_call};
+    if (!ctx) {{ fprintf(stderr, "Failed to create ctx\\n"); return 3; }}
+    const int n_vocab = {nvocab_call};
+
+    llama_batch batch = llama_batch_init(max_len + 16, 0, 1);
+    double tot_nll = 0.0;
+    long long tot_tok = 0;
+    auto t0 = std::chrono::steady_clock::now();
+
+    for (int s = 0; s < n_seqs; ++s) {{
+        {clear_call}
+        const auto & v = seqs[s];
+        const int n_in = (int) v.size() - 1;
+        batch.n_tokens = n_in;
+        for (int i = 0; i < n_in; ++i) {{
+            batch.token[i] = v[i];
+            batch.pos[i] = i;
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i] = 1;
+        }}
+        if (llama_decode(ctx, batch) != 0) {{
+            fprintf(stderr, "llama_decode failed on seq %d\\n", s);
+            return 4;
+        }}
+        double snll = 0.0;
+        for (int i = 0; i < n_in; ++i) {{
+            const float * lg = llama_get_logits_ith(ctx, i);
+            double mx = -1e30;
+            for (int j = 0; j < n_vocab; ++j) if (lg[j] > mx) mx = lg[j];
+            double se = 0.0;
+            for (int j = 0; j < n_vocab; ++j) se += std::exp((double) lg[j] - mx);
+            snll -= (double) lg[v[i + 1]] - mx - std::log(se);
+        }}
+        printf("LLAMA_SEQ %d tokens=%d nll=%.6f\\n", s, n_in, snll / n_in);
+        fflush(stdout);
+        tot_nll += snll;
+        tot_tok += n_in;
+    }}
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("LLAMA_CHECK tokens=%lld mean_nll=%.6f seconds=%.1f tok_per_s=%.1f\\n",
+           tot_tok, tot_nll / (double) tot_tok, dt, (double) tot_tok / dt);
+    llama_batch_free(batch);
+    llama_free(ctx);
+    {free_model}
+    llama_backend_free();
+    return 0;
+}}
+"""
+    nll_dir = os.path.join(WORK, "gguf_nll")
+    os.makedirs(nll_dir, exist_ok=True)
+    open(os.path.join(nll_dir, "gguf_exact_nll.cpp"), "w", encoding="utf-8").write(nll_cpp)
+    # Find built libllama + libggml libraries inside llama.cpp/build
+    lib_dir = os.path.join(src, "build", "bin")
+    if not os.path.exists(os.path.join(lib_dir, "libllama.so")):
+        lib_dir = os.path.join(src, "build", "src")
+    nll_bin = os.path.join(nll_dir, "gguf_exact_nll")
+    compile_cmd = [
+        "g++", "-O3", "-std=c++17",
+        os.path.join(nll_dir, "gguf_exact_nll.cpp"),
+        "-I" + os.path.join(src, "include"),
+        "-I" + os.path.join(src, "ggml", "include"),
+        "-L" + os.path.join(src, "build", "bin"),
+        "-L" + os.path.join(src, "build", "src"),
+        "-L" + os.path.join(src, "build", "ggml", "src"),
+        "-Wl,-rpath," + os.path.join(src, "build", "bin") + ":" + os.path.join(src, "build", "src") + ":" + os.path.join(src, "build", "ggml", "src"),
+        "-lllama", "-lggml", "-lggml-base", "-lggml-cpu", "-lpthread", "-lm",
+        "-o", nll_bin,
+    ]
+    rc, out = sh(compile_cmd, 120)
+    if rc != 0:
+        # Fallback: find all .so/.a in build/
+        log(f"Direct link failed ({out[-400:]}); trying wildcard lib link...")
+        libs = []
+        for root_d, _, fnames in os.walk(os.path.join(src, "build")):
+            for fn in fnames:
+                if fn.startswith(("libllama", "libggml")) and (fn.endswith(".so") or fn.endswith(".a")):
+                    libs.append(os.path.join(root_d, fn))
+        compile_cmd2 = [
+            "g++", "-O3", "-std=c++17",
+            os.path.join(nll_dir, "gguf_exact_nll.cpp"),
+            "-I" + os.path.join(src, "include"),
+            "-I" + os.path.join(src, "ggml", "include"),
+        ] + sorted(set(libs)) + ["-Wl,-rpath," + os.path.join(src, "build", "bin"), "-lpthread", "-lm", "-fopenmp", "-o", nll_bin]
+        rc, out = sh(compile_cmd2, 120)
+    assert rc == 0, f"gguf_exact_nll compile failed: {out[-1000:]}"
+
+    log(f"Built llama-bench + gemini_e8_engine + gguf_exact_nll in {time.time() - t0:.1f}s")
+    return {
+        "bench": os.path.join(src, "build", "bin", "llama-bench"),
+        "e8": os.path.join(e8_dir, "build", "gemini_e8_engine"),
+        "nll": nll_bin,
+    }
+
+
+def build_mixed_16k_tokens_and_arch(tok_path: str, cal_path: str, n_c4: int = 32, n_wt2: int = 32, seq_len: int = 256) -> Dict[str, Any]:
+    """Builds 64 x 256 = 16,384 held-out mixed tokens (32 C4 val + 32 WT2 test) AND
+    disjoint calibration tokens (2 x 1024 from C4 train + WT2 train)."""
+    from datasets import load_dataset
+    from transformers import AutoConfig, AutoTokenizer
+
+    cfg = AutoConfig.from_pretrained(MINITRON_ID)
+    tok = AutoTokenizer.from_pretrained(MINITRON_ID)
+
+    # Held-out WikiText-2 test (skip first 0, collect 32 x (256+1))
+    ds_wt_te = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    wt_ids: List[int] = []
+    for row in ds_wt_te:
+        if row["text"].strip():
+            wt_ids.extend(tok.encode(row["text"] + "\n", add_special_tokens=False))
+        if len(wt_ids) >= n_wt2 * (seq_len + 1) + 512:
+            break
+
+    # Held-out C4 validation (streaming!)
+    c4_ids: List[int] = []
+    try:
+        ds_c4_va = load_dataset("allenai/c4", "en", split="validation", streaming=True)
+        for row in ds_c4_va:
+            txt = row.get("text", "").strip()
+            if len(txt) > 300:
+                c4_ids.extend(tok.encode(txt + "\n", add_special_tokens=False))
+            if len(c4_ids) >= n_c4 * (seq_len + 1) + 512:
+                break
+    except Exception as e:
+        log(f"C4 val fallback to FineWeb-Edu ({e})")
+        ds_fb = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True)
+        for idx, row in enumerate(ds_fb):
+            if idx < 200:
+                continue
+            txt = row.get("text", "").strip()
+            if len(txt) > 300:
+                c4_ids.extend(tok.encode(txt + "\n", add_special_tokens=False))
+            if len(c4_ids) >= n_c4 * (seq_len + 1) + 512:
+                break
+
+    eval_seqs: List[List[int]] = []
+    eval_sources: List[str] = []
+    for i in range(n_c4):
+        eval_seqs.append(c4_ids[i * (seq_len + 1) : (i + 1) * (seq_len + 1)])
+        eval_sources.append("c4_val")
+    for i in range(n_wt2):
+        eval_seqs.append(wt_ids[i * (seq_len + 1) : (i + 1) * (seq_len + 1)])
+        eval_sources.append("wt2_test")
+
+    with open(tok_path, "wb") as f:
+        f.write(struct.pack("<i", len(eval_seqs)))
+        for s in eval_seqs:
+            f.write(struct.pack("<i", len(s)))
+            f.write(struct.pack(f"<{len(s)}i", *s))
+
+    # Disjoint calibration (WT2 train + C4 train)
+    ds_wt_tr = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    cal_wt: List[int] = []
+    for row in ds_wt_tr:
+        if row["text"].strip():
+            cal_wt.extend(tok.encode(row["text"] + "\n", add_special_tokens=False))
+        if len(cal_wt) >= 1200:
+            break
+    cal_c4: List[int] = []
+    try:
+        ds_c4_tr = load_dataset("allenai/c4", "en", split="train", streaming=True)
+        for row in ds_c4_tr:
+            txt = row.get("text", "").strip()
+            if len(txt) > 300:
+                cal_c4.extend(tok.encode(txt + "\n", add_special_tokens=False))
+            if len(cal_c4) >= 1200:
+                break
+    except Exception:
+        cal_c4 = cal_wt[1024:] if len(cal_wt) >= 2048 else cal_wt
+
+    cal_seqs = [cal_c4[:1024], cal_wt[:1024]]
+    with open(cal_path, "wb") as f:
+        f.write(struct.pack("<i", len(cal_seqs)))
+        for s in cal_seqs:
+            f.write(struct.pack("<i", len(s)))
+            f.write(struct.pack(f"<{len(s)}i", *s))
+
+    hd = getattr(cfg, "head_dim", None) or (cfg.hidden_size // cfg.num_attention_heads)
+    rot = int(round(hd * float(getattr(cfg, "partial_rotary_factor", 1.0))))
+    arch = {
+        "L": int(cfg.num_hidden_layers), "d": int(cfg.hidden_size), "ff": int(cfg.intermediate_size),
+        "heads": int(cfg.num_attention_heads), "kv": int(cfg.num_key_value_heads),
+        "hd": int(hd), "rot": int(rot), "vocab": int(cfg.vocab_size),
+        "eps": float(getattr(cfg, "norm_eps", getattr(cfg, "rms_norm_eps", 1e-5))),
+        "theta": float(getattr(cfg, "rope_theta", 10000.0)),
+        "eval_sources": eval_sources,
+        "eval_tokens_total": len(eval_seqs) * seq_len,
+    }
+    return arch
+
+
+def unified_minitron_bytes_mib(gguf_path: str, arch: Dict[str, Any], live: float = 1.0, s1: float = 1.0, head_mode: str = "dense", cand_frac: float = 1.0) -> Dict[str, float]:
+    """STRICT UNIFIED BYTE-COUNTING RULE (from an internal review, section 5.3):
+      - For dense GGUF: exact sum of tensor sizes from file (total file bytes - metadata, approx file size minus ~2 MiB header; we read exact tensor bytes via gguf!).
+      - For sparse e8 on Q4_K_M:
+          * W_qkv + W_o + norms: 100% read
+          * W_up (Q4_K): if abort ON -> 2-bit plane (2/4.5 of codes+scales ≈ 36% of Q4_K) + s1 * 100% of Q4_K pass-2
+          * W_down (Q4_K -> DownTiled128 packed 4-bit + FP16 scales):
+              - codes: live * (0.5 byte/weight)
+              - scales: 100% of FP16 dblk/dmin (2 bytes/weight-block of 32? Wait: in DownTiled128 scales are PER COLUMN [2*ff*24 bytes = 442 KiB/layer], read ONLY for active columns, PLUS we ALSO report conservative full-scale-table figure!)
+          * lm_head (Q6_K): if two2 -> 2 bits/weight + cand_frac * Q6_K bytes!
+    """
+    from gguf import GGUFReader
+    r = GGUFReader(gguf_path)
+    tot_b = 0
+    by_cat = {"emb": 0, "proj": 0, "up": 0, "down": 0, "head": 0, "norm": 0}
+    for t in r.tensors:
+        nb = int(t.n_bytes)
+        tot_b += nb
+        nm = t.name
+        if "token_embd" in nm:
+            by_cat["emb"] += nb
+        elif nm == "output.weight":
+            by_cat["head"] += nb
+        elif "ffn_up" in nm:
+            by_cat["up"] += nb
+        elif "ffn_down" in nm:
+            by_cat["down"] += nb
+        elif any(k in nm for k in ("attn_q", "attn_k", "attn_v", "attn_output")):
+            by_cat["proj"] += nb
+        else:
+            by_cat["norm"] += nb
+
+    # Weight bytes read per decode token (excluding 1-row embedding lookup ~6 KiB)
+    dense_read = by_cat["proj"] + by_cat["up"] + by_cat["down"] + by_cat["head"] + by_cat["norm"]
+    # Q4_K exact breakdown: 144 bytes per 256 weights = 128 bytes of 4-bit nibbles (88.9%) + 16 bytes of scales/mins (11.1%)
+    # Under the STRICT rule (scale tables read in full for W_down, 11.1% always read + 88.9% * live):
+    if s1 < 0.999:
+        # Exact e8 UpPlane64 pass-1 record size per row:
+        # bits (d/8 B, 1-bit MSB) + sc (d/32 B) + mn (d/32 B) + hd (2*d/256 B) + dm (2*d/256 B)
+        # = 384 + 96 + 96 + 24 + 24 = 624 B/row (exact 36.11% of 1728 B Q4_K row!)
+        up_p1_row = (arch["d"] // 8) + 2 * (arch["d"] // 32) + 4 * (arch["d"] // 256)
+        up_p1_bytes = arch["L"] * arch["ff"] * up_p1_row
+        up_read = up_p1_bytes + s1 * by_cat["up"]
+    else:
+        up_read = by_cat["up"]
+
+    # W_down strict rule:
+    # (a) conservative (the internal review, section 5.3): scale table (11.11% of Q4_K) read in full + codes (88.89%) * live
+    down_read_strict = (0.111111 + 0.888889 * live) * by_cat["down"]
+    # (b) actual e8 DownTiled128 layout (scales stored per column tile alongside codes -> both scale with live!)
+    # Each active col of d=3072: 1536 bytes codes + 24 tiles * 4 bytes (FP16 dblk+dmin) = 1632 B/col (vs Q4_K 1728 B/col)
+    down_read_e8_actual = live * arch["L"] * arch["ff"] * (arch["d"] // 2 + (arch["d"] // 128) * 4) if live < 0.999 else by_cat["down"]
+
+    # lm_head:
+    if head_mode == "two2":
+        # 2 bits/weight + 4B scale/row + cand_frac * Q6_K
+        head_p1 = arch["vocab"] * (arch["d"] * 2 // 8 + 4)
+        head_read = head_p1 + cand_frac * by_cat["head"]
+    elif head_mode == "two1":
+        head_p1 = arch["vocab"] * (arch["d"] // 8 + 4)
+        head_read = head_p1 + cand_frac * by_cat["head"]
+    else:
+        head_read = by_cat["head"]
+
+    active_strict = by_cat["proj"] + up_read + down_read_strict + head_read + by_cat["norm"]
+    active_e8 = by_cat["proj"] + up_read + down_read_e8_actual + head_read + by_cat["norm"]
+    return {
+        "disk_mib": round(tot_b / (1024 ** 2), 2),
+        "dense_read_mib": round(dense_read / (1024 ** 2), 2),
+        "active_read_mib_strict_full_scales": round(active_strict / (1024 ** 2), 2),
+        "active_read_mib_e8_actual_layout": round(active_e8 / (1024 ** 2), 2),
+        "ratio_vs_dense_strict": round(dense_read / max(1.0, active_strict), 3),
+        "ratio_vs_dense_e8": round(dense_read / max(1.0, active_e8), 3),
+    }
+
+
+def run_gpu_6bench_and_opt67b(out_path: str, res_all: Dict[str, Any]) -> None:
+    """Part 3 (6-task downstream accuracy on Minitron-4B vs Qwen2.5-3B vs Llama-3.2-3B-Instruct)
+    AND Part 4 (OPT-6.7B second-model joint stack on 16,384 mixed C4+WT2 tokens)."""
+    import torch
+    import torch.nn.functional as F
+    from datasets import load_dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log(f"=== PART 3: GPU 6-BENCHMARK ACCURACY COMPARISON (dev={dev}) ===")
+
+    # Load 300 deterministic examples from each of 6 standard benchmarks (1,800 total!)
+    tasks: Dict[str, List[Tuple[str, List[str], int]]] = {}
+    N_PER = 300
+
+    # 1. ARC-Easy
+    ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="validation")
+    items = []
+    for r in ds:
+        lbls = r["choices"]["label"]
+        txts = r["choices"]["text"]
+        if r["answerKey"] in lbls:
+            items.append((f"Question: {r['question']}\nAnswer:", [" " + t for t in txts], lbls.index(r["answerKey"])))
+        if len(items) >= N_PER:
+            break
+    tasks["arc_easy"] = items
+
+    # 2. ARC-Challenge
+    ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="validation")
+    items = []
+    for r in ds:
+        lbls = r["choices"]["label"]
+        txts = r["choices"]["text"]
+        if r["answerKey"] in lbls:
+            items.append((f"Question: {r['question']}\nAnswer:", [" " + t for t in txts], lbls.index(r["answerKey"])))
+        if len(items) >= N_PER:
+            break
+    tasks["arc_challenge"] = items
+
+    # 3. PIQA
+    try:
+        ds = load_dataset("ybisk/piqa", split="validation", trust_remote_code=True)
+    except Exception:
+        ds = load_dataset("baber/piqa", split="validation")
+    items = []
+    for r in ds:
+        items.append((f"Question: {r['goal']}\nAnswer:", [" " + r["sol1"], " " + r["sol2"]], int(r["label"])))
+        if len(items) >= N_PER:
+            break
+    tasks["piqa"] = items
+
+    # 4. HellaSwag
+    ds = load_dataset("Rowan/hellaswag", split="validation")
+    items = []
+    for r in ds:
+        if str(r["label"]).isdigit():
+            items.append((r["ctx"], [" " + e for e in r["endings"]], int(r["label"])))
+        if len(items) >= N_PER:
+            break
+    tasks["hellaswag"] = items
+
+    # 5. WinoGrande
+    ds = load_dataset("allenai/winogrande", "winogrande_xl", split="validation")
+    items = []
+    for r in ds:
+        if r["answer"] in ("1", "2") and "_" in r["sentence"]:
+            pre, post = r["sentence"].split("_", 1)
+            # Standard WinoGrande: score suffix conditioned on prefix+option
+            items.append(("__WINO__" + pre, [r["option1"] + "|||" + post, r["option2"] + "|||" + post], int(r["answer"]) - 1))
+        if len(items) >= N_PER:
+            break
+    tasks["winogrande"] = items
+
+    # 6. BoolQ
+    ds = load_dataset("google/boolq", split="validation")
+    items = []
+    for r in ds:
+        p = r["passage"][:900]
+        items.append((f"Passage: {p}\nQuestion: {r['question']}?\nAnswer:", [" no", " yes"], 1 if r["answer"] else 0))
+        if len(items) >= N_PER:
+            break
+    tasks["boolq"] = items
+
+    log("Loaded 6 benchmarks: " + ", ".join(f"{k}={len(v)}" for k, v in tasks.items()))
+
+    @torch.no_grad()
+    def eval_6tasks(model, tok, tag: str) -> Dict[str, Any]:
+        t0 = time.time()
+        out_t: Dict[str, Any] = {}
+        accs = []
+        for tname, t_items in tasks.items():
+            correct = 0
+            for prompt, choices, gold in t_items:
+                best_i, best_s = 0, -1e30
+                is_wino = prompt.startswith("__WINO__")
+                base_pre = prompt[8:] if is_wino else prompt
+                for ci, ch in enumerate(choices):
+                    if is_wino:
+                        opt, suf = ch.split("|||", 1)
+                        p_ids = tok.encode(base_pre + opt, add_special_tokens=True)
+                        s_ids = tok.encode(suf, add_special_tokens=False)
+                        if not s_ids:
+                            s_ids = [tok.eos_token_id or 0]
+                        full = torch.tensor([p_ids + s_ids], device=dev)
+                        lg = model(full).logits[0, len(p_ids) - 1 : len(p_ids) + len(s_ids) - 1, :].float()
+                        lp = F.log_softmax(lg, dim=-1)
+                        sc = lp[torch.arange(len(s_ids), device=dev), torch.tensor(s_ids, device=dev)].mean().item()
+                    else:
+                        p_ids = tok.encode(base_pre, add_special_tokens=True)
+                        c_ids = tok.encode(ch, add_special_tokens=False)
+                        if not c_ids:
+                            c_ids = [tok.eos_token_id or 0]
+                        full = torch.tensor([p_ids + c_ids], device=dev)
+                        lg = model(full).logits[0, len(p_ids) - 1 : len(p_ids) + len(c_ids) - 1, :].float()
+                        lp = F.log_softmax(lg, dim=-1)
+                        # Length-normalized log-prob (acc_norm standard for ARC/HellaSwag/PIQA, identical for 1-tok BoolQ)
+                        sc = lp[torch.arange(len(c_ids), device=dev), torch.tensor(c_ids, device=dev)].mean().item()
+                    if sc > best_s:
+                        best_s, best_i = sc, ci
+                if best_i == gold:
+                    correct += 1
+            acc = 100.0 * correct / max(1, len(t_items))
+            se = 100.0 * math.sqrt((acc / 100.0) * (1.0 - acc / 100.0) / max(1, len(t_items)))
+            out_t[tname] = {"acc": round(acc, 2), "se": round(se, 2), "n": len(t_items)}
+            accs.append(acc)
+        out_t["mean_acc"] = round(sum(accs) / len(accs), 2)
+        out_t["seconds"] = round(time.time() - t0, 1)
+        log(f"  [6-bench {tag}] mean={out_t['mean_acc']:.2f}% | " +
+            " ".join(f"{k}={out_t[k]['acc']:.1f}" for k in tasks) + f" ({out_t['seconds']}s)")
+        return out_t
+
+    def fake_q4k_weight(W: torch.Tensor) -> torch.Tensor:
+        """Group-32 asymmetric 4-bit quantization (accurate Q4_K proxy on GPU)."""
+        orig_dtype = W.dtype
+        wf = W.float()
+        rows, cols = wf.shape
+        if cols % 32 != 0:
+            return W
+        g = wf.view(rows, cols // 32, 32)
+        mn = g.amin(dim=-1, keepdim=True)
+        mx = g.amax(dim=-1, keepdim=True)
+        sc = (mx - mn).clamp_min(1e-8) / 15.0
+        q = torch.round((g - mn) / sc).clamp(0, 15)
+        return (q * sc + mn).view(rows, cols).to(orig_dtype)
+
+    def fwht_last(x: torch.Tensor) -> torch.Tensor:
+        orig_d = x.shape[-1]
+        p2 = 1 << (orig_d - 1).bit_length()
+        if p2 != orig_d:
+            x = F.pad(x, (0, p2 - orig_d))
+        y = x.clone()
+        h = 1
+        while h < p2:
+            y = y.view(*y.shape[:-1], p2 // (2 * h), 2, h)
+            a, b = y[..., 0, :].clone(), y[..., 1, :].clone()
+            y[..., 0, :] = a + b
+            y[..., 1, :] = a - b
+            y = y.view(*x.shape[:-1], p2)
+            h <<= 1
+        return (y / math.sqrt(p2))[..., :orig_d]
+
+    bench6: Dict[str, Any] = {}
+    for m_tag, m_id in [
+        ("Minitron-4B-Base-BF16", MINITRON_ID),
+        ("Qwen2.5-3B-Base-BF16", "Qwen/Qwen2.5-3B"),
+        ("Llama-3.2-3B-Inst-BF16", "unsloth/Llama-3.2-3B-Instruct"),
+    ]:
+        log(f"Loading {m_id} for 6-task benchmark...")
+        tok = AutoTokenizer.from_pretrained(m_id)
+        mod = AutoModelForCausalLM.from_pretrained(m_id, torch_dtype=torch.bfloat16).to(dev).eval()
+        bench6[m_tag] = eval_6tasks(mod, tok, m_tag)
+
+        # For Minitron-4B, ALSO measure Q4_K-quantized AND Q4_K + our full tricks (abort + skip-down + 2-bit head 2%)!
+        if m_tag == "Minitron-4B-Base-BF16":
+            # Quantize all linear layers to group-32 Q4_K
+            for name, m in mod.named_modules():
+                if isinstance(m, torch.nn.Linear) and "lm_head" not in name:
+                    m.weight.data.copy_(fake_q4k_weight(m.weight.data))
+            bench6["Minitron-4B-Base-Q4K_sim"] = eval_6tasks(mod, tok, "Minitron-4B-Q4K_sim")
+
+            # Add calibrated 2-bit-plane abort on up_proj + 2-bit Hadamard 2% shortlist on lm_head!
+            log("  Calibrating Minitron-4B abort + 2-bit Hadamard head (2%) on disjoint WT2 train...")
+            ds_cal = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+            cal_ids: List[int] = []
+            for r in ds_cal:
+                if r["text"].strip():
+                    cal_ids.extend(tok.encode(r["text"] + "\n", add_special_tokens=False))
+                if len(cal_ids) >= 2048:
+                    break
+            cal_t = torch.tensor([cal_ids[:1024], cal_ids[1024:2048]], device=dev)
+
+            # Hook up_proj for calibration then abort (alpha=0.5, matching e8!)
+            hooks = []
+            cal_err: Dict[int, torch.Tensor] = {}
+            up_p2_w: Dict[int, torch.Tensor] = {}
+            for li, layer in enumerate(mod.model.layers):
+                W = layer.mlp.up_proj.weight.data.float()
+                g = W.view(W.shape[0], -1, 32)
+                am = g.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+                u = (g / am).clamp(-0.9999, 0.9999)
+                p0 = torch.where(u >= 0.0, 0.5, -0.5)
+                p1 = torch.where((u - p0) >= 0.0, 0.25, -0.25)
+                up_p2_w[li] = ((p0 + p1) * am).view_as(W).to(torch.bfloat16)
+
+                def make_cal_hook(idx):
+                    def _hk(module, inp, out):
+                        x = inp[0]
+                        u2 = F.linear(x, up_p2_w[idx])
+                        err = (out.float() - u2.float()).pow(2).mean(dim=(0, 1)).sqrt()
+                        cal_err[idx] = err
+                    return _hk
+                hooks.append(layer.mlp.up_proj.register_forward_hook(make_cal_hook(li)))
+            with torch.no_grad():
+                mod(cal_t)
+            for h in hooks:
+                h.remove()
+
+            # Install abort hooks (alpha=0.5)
+            for li, layer in enumerate(mod.model.layers):
+                thr = (-0.5 * cal_err[li]).to(torch.bfloat16).view(1, 1, -1)
+                def make_abort_hook(idx, thresh):
+                    def _hk(module, inp, out):
+                        x = inp[0]
+                        u2 = F.linear(x, up_p2_w[idx])
+                        keep = u2 >= thresh
+                        return torch.where(keep, out, torch.zeros_like(out))
+                    return _hk
+                hooks.append(layer.mlp.up_proj.register_forward_hook(make_abort_hook(li, thr)))
+
+            # Build 2-bit Hadamard head shortlist (2% = 5120 rows)
+            W_hd = mod.lm_head.weight.data.float()  # [V, d]
+            W_rot = fwht_last(W_hd)
+            w_rms = W_rot.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+            # 2-bit nested bipolar {-3,-1,+1,+3} * (0.6745 * rms)
+            b0 = (W_rot >= 0).float()
+            med = 0.6745 * w_rms
+            b1 = (W_rot.abs() >= med).float()
+            w_q2 = ((2.0 * b0 - 1.0) * (1.0 + 2.0 * b1) * (0.5 * med)).to(torch.bfloat16)
+            # Calibrate scalar slope c, b on cal_t last hidden states
+            V_sz = W_hd.shape[0]
+            K_cand = max(1, int(round(0.02 * V_sz)))
+            cal_cm, cal_em = [], []
+            def _cal_mh(module, inp, out):
+                xr = fwht_last(inp[0].float()).to(torch.bfloat16)
+                cal_cm.append(F.linear(xr, w_q2).float().flatten())
+                cal_em.append(out.float().flatten())
+            h_cm = mod.lm_head.register_forward_hook(_cal_mh)
+            with torch.no_grad():
+                mod(cal_t[:, :64])
+            h_cm.remove()
+            ccm, eem = torch.cat(cal_cm), torch.cat(cal_em)
+            cmm, emm = ccm.mean(), eem.mean()
+            c_m = (((ccm - cmm) * (eem - emm)).mean() / ((ccm - cmm).pow(2).mean().clamp_min(1e-8))).item()
+            b_m = (emm - c_m * cmm).item()
+            del cal_cm, cal_em, ccm, eem
+
+            def head_hook(module, inp, out):
+                x = inp[0]
+                x_rot = fwht_last(x.float()).to(torch.bfloat16)
+                coarse = F.linear(x_rot, w_q2) * c_m + b_m
+                top_idx = coarse.topk(K_cand, dim=-1).indices
+                res = coarse.clone()
+                res.scatter_(-1, top_idx, out.gather(-1, top_idx))
+                return res
+            hooks.append(mod.lm_head.register_forward_hook(head_hook))
+            bench6["Minitron-4B-Q4K_plus_e8_tricks_2pct"] = eval_6tasks(mod, tok, "Minitron-4B-Q4K+e8(2%)")
+            for h in hooks:
+                h.remove()
+
+        del mod
+        gc.collect()
+        torch.cuda.empty_cache()
+        # ARCHIVE: the original deleted the whole download cache here: shutil.rmtree("/workspace/hf/hub", ignore_errors=True)
+
+    res_all["part3_gpu_6bench"] = bench6
+    save_json(out_path, res_all)
+
+    # ---------------- PART 4: SECOND MODEL JOINT STACK (OPT-6.7B, ReLU, 16,384 MIXED TOKENS!) ---------------- #
+    log("=== PART 4: SECOND MODEL JOINT STACK (facebook/opt-6.7b, 16,384 mixed C4+WT2 tokens) ===")
+    opt_id = "facebook/opt-6.7b"
+    tok_o = AutoTokenizer.from_pretrained(opt_id)
+    mod_o = AutoModelForCausalLM.from_pretrained(opt_id, torch_dtype=torch.bfloat16).to(dev).eval()
+
+    # Build 64 x 256 = 16,384 mixed C4+WT2 tokens + disjoint calibration
+    ds_wt_te = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    wt_ids = []
+    for r in ds_wt_te:
+        if r["text"].strip():
+            wt_ids.extend(tok_o.encode(r["text"] + "\n", add_special_tokens=False))
+        if len(wt_ids) >= 32 * 257 + 256:
+            break
+    c4_ids = []
+    try:
+        ds_c4_va = load_dataset("allenai/c4", "en", split="validation", streaming=True)
+        for r in ds_c4_va:
+            if len(r.get("text", "").strip()) > 300:
+                c4_ids.extend(tok_o.encode(r["text"].strip() + "\n", add_special_tokens=False))
+            if len(c4_ids) >= 32 * 257 + 256:
+                break
+    except Exception:
+        c4_ids = wt_ids[:]
+    eval_opt = [c4_ids[i * 257 : (i + 1) * 257] for i in range(32)] + [wt_ids[i * 257 : (i + 1) * 257] for i in range(32)]
+
+    ds_wt_tr = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    cal_o = []
+    for r in ds_wt_tr:
+        if r["text"].strip():
+            cal_o.extend(tok_o.encode(r["text"] + "\n", add_special_tokens=False))
+        if len(cal_o) >= 2048:
+            break
+    cal_opt_t = torch.tensor([cal_o[:1024], cal_o[1024:2048]], device=dev)
+
+    @torch.no_grad()
+    def eval_opt_nll(model) -> List[float]:
+        out_s = []
+        for sq in eval_opt:
+            inp = torch.tensor([sq[:-1]], device=dev)
+            tgt = torch.tensor(sq[1:], device=dev)
+            lg = model(inp).logits[0].float()
+            out_s.append(F.cross_entropy(lg, tgt).item())
+        return out_s
+
+    opt_nlls: Dict[str, List[float]] = {}
+    opt_nlls["bf16"] = eval_opt_nll(mod_o)
+    log(f"  OPT-6.7B BF16 mean_nll = {sum(opt_nlls['bf16'])/len(opt_nlls['bf16']):.5f}")
+
+    # Quantize OPT-6.7B to group-32 Q4_K proxy
+    for name, m in mod_o.named_modules():
+        if isinstance(m, torch.nn.Linear) and "lm_head" not in name:
+            m.weight.data.copy_(fake_q4k_weight(m.weight.data))
+    opt_nlls["q4k_dense"] = eval_opt_nll(mod_o)
+    log(f"  OPT-6.7B Q4K_dense mean_nll = {sum(opt_nlls['q4k_dense'])/len(opt_nlls['q4k_dense']):.5f}")
+
+    # Calibrate 2-bit-plane abort on fc1 (OPT ReLU FFN!) + measure live/s1 rates
+    layers_o = mod_o.model.decoder.layers
+    fc1_p2: Dict[int, torch.Tensor] = {}
+    fc1_err: Dict[int, torch.Tensor] = {}
+    hooks = []
+    for li, ly in enumerate(layers_o):
+        W = ly.fc1.weight.data.float()
+        g = W.view(W.shape[0], -1, 32)
+        am = g.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        u = (g / am).clamp(-0.9999, 0.9999)
+        p0 = torch.where(u >= 0.0, 0.5, -0.5)
+        p1 = torch.where((u - p0) >= 0.0, 0.25, -0.25)
+        fc1_p2[li] = ((p0 + p1) * am).view_as(W).to(torch.bfloat16)
+
+        def make_ch(idx):
+            def _hk(module, inp, out):
+                u2 = F.linear(inp[0], fc1_p2[idx], module.bias)
+                fc1_err[idx] = (out.float() - u2.float()).pow(2).mean(dim=(0, 1)).sqrt()
+            return _hk
+        hooks.append(ly.fc1.register_forward_hook(make_ch(li)))
+    with torch.no_grad():
+        mod_o(cal_opt_t)
+    for h in hooks:
+        h.remove()
+    hooks.clear()
+
+    # Build 2-bit Hadamard head on OPT lm_head (vocab=50272, d=4096)
+    W_ho = mod_o.lm_head.weight.data.float()
+    W_hor = fwht_last(W_ho)
+    wh_rms = W_hor.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    med_o = 0.6745 * wh_rms
+    w_q2_o = ((2.0 * (W_hor >= 0).float() - 1.0) * (1.0 + 2.0 * (W_hor.abs() >= med_o).float()) * (0.5 * med_o)).to(torch.bfloat16)
+
+    # Calibrate linear rescale (c, b) for coarse 2-bit head logits on cal_opt_t
+    cal_c_list, cal_e_list = [], []
+    def cal_hd_hk(module, inp, out):
+        xr = fwht_last(inp[0].float()).to(torch.bfloat16)
+        cal_c_list.append(F.linear(xr, w_q2_o).float().flatten())
+        cal_e_list.append(out.float().flatten())
+    h_hd = mod_o.lm_head.register_forward_hook(cal_hd_hk)
+    with torch.no_grad():
+        mod_o(cal_opt_t[:, :128])
+    h_hd.remove()
+    cc = torch.cat(cal_c_list)
+    ee = torch.cat(cal_e_list)
+    cm, em = cc.mean(), ee.mean()
+    c_opt = (((cc - cm) * (ee - em)).mean() / ((cc - cm).pow(2).mean().clamp_min(1e-8))).item()
+    b_opt = (em - c_opt * cm).item()
+    del cal_c_list, cal_e_list, cc, ee
+
+    opt_rates: Dict[str, Any] = {}
+    for cfg_name, use_abort, head_frac in [
+        ("q4k_skipdown_only", False, 1.0),
+        ("q4k_skip_two2_2pct", False, 0.02),
+        ("q4k_full_two2_2pct", True, 0.02),
+        ("q4k_full_two2_4pct", True, 0.04),
+    ]:
+        s1_acc, live_acc = [], []
+        hooks = []
+        for li, ly in enumerate(layers_o):
+            thr = (-0.5 * fc1_err[li]).to(torch.bfloat16).view(1, 1, -1)
+            def make_ah(idx, thresh, do_ab):
+                def _hk(module, inp, out):
+                    if do_ab:
+                        u2 = F.linear(inp[0], fc1_p2[idx], module.bias)
+                        keep = u2 >= thresh
+                        s1_acc.append(keep.float().mean().item())
+                        out_new = torch.where(keep, out, torch.zeros_like(out))
+                        live_acc.append((out_new > 0).float().mean().item())
+                        return out_new
+                    else:
+                        s1_acc.append(1.0)
+                        live_acc.append((out > 0).float().mean().item())
+                        return out
+                return _hk
+            hooks.append(ly.fc1.register_forward_hook(make_ah(li, thr, use_abort)))
+        if head_frac < 0.999:
+            K_o = max(1, int(round(head_frac * W_ho.shape[0])))
+            def make_hh(k_val):
+                def _hh(module, inp, out):
+                    xr = fwht_last(inp[0].float()).to(torch.bfloat16)
+                    coarse = F.linear(xr, w_q2_o) * c_opt + b_opt
+                    top_i = coarse.topk(k_val, dim=-1).indices
+                    res = coarse.clone()
+                    res.scatter_(-1, top_i, out.gather(-1, top_i))
+                    return res
+                return _hh
+            hooks.append(mod_o.lm_head.register_forward_hook(make_hh(K_o)))
+
+        opt_nlls[cfg_name] = eval_opt_nll(mod_o)
+        for h in hooks:
+            h.remove()
+        lv = sum(live_acc) / max(1, len(live_acc))
+        s1 = sum(s1_acc) / max(1, len(s1_acc))
+
+        # Unified byte accounting for OPT-6.7B (32L, d=4096, ff=16384, V=50272; Q4_K=4.5b/w, head Q6_K=6.5625b/w)
+        L_o, d_o, ff_o, V_o = 32, 4096, 16384, 50272
+        b_proj = L_o * 4 * d_o * d_o * 4.5 / 8.0
+        b_up = L_o * d_o * ff_o * 4.5 / 8.0
+        b_dn = L_o * d_o * ff_o * 4.5 / 8.0
+        b_hd = V_o * d_o * 6.5625 / 8.0
+        b_dense = b_proj + b_up + b_dn + b_hd
+        up_r = (L_o * ff_o * (d_o * 2 / 8.0 + (d_o / 32.0) * 2.0) + s1 * b_up) if use_abort else b_up
+        # STRICT unified rule: W_down scale table (11.11%) read in full!
+        dn_r_strict = (0.111111 + 0.888889 * lv) * b_dn
+        dn_r_tiled = lv * L_o * ff_o * (d_o / 2.0 + (d_o / 128.0) * 4.0)
+        hd_r = (V_o * (d_o * 2 / 8.0 + 4.0) + head_frac * b_hd) if head_frac < 0.999 else b_hd
+        tot_strict = b_proj + up_r + dn_r_strict + hd_r
+        tot_tiled = b_proj + up_r + dn_r_tiled + hd_r
+
+        ps_q4 = paired_stats(opt_nlls[cfg_name], opt_nlls["q4k_dense"])
+        opt_rates[cfg_name] = {
+            "mean_nll": round(sum(opt_nlls[cfg_name]) / len(opt_nlls[cfg_name]), 6),
+            "delta_vs_q4k_dense": ps_q4,
+            "live_ffn": round(lv, 4),
+            "s1_pass": round(s1, 4),
+            "head_frac": head_frac,
+            "dense_mib": round(b_dense / (1024 ** 2), 2),
+            "active_mib_strict_full_scales": round(tot_strict / (1024 ** 2), 2),
+            "active_mib_tiled_layout": round(tot_tiled / (1024 ** 2), 2),
+            "ratio_vs_dense_strict": round(b_dense / tot_strict, 3),
+            "ratio_vs_dense_tiled": round(b_dense / tot_tiled, 3),
+        }
+        log(f"  [OPT-6.7B {cfg_name}] nll={opt_rates[cfg_name]['mean_nll']:.5f} "
+            f"(d={ps_q4['mean_diff']:+.5f}±{ps_q4['se']:.5f}) live={lv:.3f} s1={s1:.3f} "
+            f"strict={opt_rates[cfg_name]['ratio_vs_dense_strict']:.2f}x tiled={opt_rates[cfg_name]['ratio_vs_dense_tiled']:.2f}x")
+
+    res_all["part4_opt67b_16k"] = {
+        "n_tokens": 64 * 256,
+        "bf16_mean_nll": round(sum(opt_nlls["bf16"]) / len(opt_nlls["bf16"]), 6),
+        "q4k_dense_mean_nll": round(sum(opt_nlls["q4k_dense"]) / len(opt_nlls["q4k_dense"]), 6),
+        "q4k_vs_bf16": paired_stats(opt_nlls["q4k_dense"], opt_nlls["bf16"]),
+        "modes": opt_rates,
+    }
+    save_json(out_path, res_all)
+    del mod_o
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work-src", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    os.makedirs(WORK, exist_ok=True)
+    ci = cpu_info()
+    n_eff = ci["effective_cpus"]
+    node0 = ci.get("node0_phys_cpus")
+    use_pin = bool(node0 and ci.get("has_taskset"))
+    pin_prefix = ["taskset", "-c", node0] if use_pin else []
+    log(f"CPU: {ci.get('Model name')} | L3={ci.get('L3 cache')} | eff_cpus={n_eff} | pin={pin_prefix} | avx512_vnni={ci.get('avx512_vnni')}")
+
+    res: Dict[str, Any] = {"cpu_info": ci, "equal_pin_prefix": pin_prefix}
+    save_json(args.out, res)
+
+    bins = build_binaries(n_eff, args.work_src)
+
+    # Download GGUF files (Minitron-4B 7-quant ladder + 2 modern 3B peers!)
+    from huggingface_hub import hf_hub_download
+    gguf_dir = os.path.join(WORK, "ggufs")
+    os.makedirs(gguf_dir, exist_ok=True)
+    quant_paths: Dict[str, str] = {}
+    for qname, qfile in QUANT_GGUFS:
+        log(f"Downloading {MINITRON_GGUF_REPO}/{qfile}...")
+        quant_paths[qname] = hf_hub_download(MINITRON_GGUF_REPO, qfile, local_dir=gguf_dir)
+    peer_paths: Dict[str, str] = {}
+    for pname, prepo, pfile in PEER_GGUFS:
+        log(f"Downloading {prepo}/{pfile}...")
+        peer_paths[pname] = hf_hub_download(prepo, pfile, local_dir=gguf_dir)
+
+    tok_16k = os.path.join(WORK, "eval_16k_mixed.bin")
+    cal_2k = os.path.join(WORK, "cal_2k_disjoint.bin")
+    arch = build_mixed_16k_tokens_and_arch(tok_16k, cal_2k, n_c4=32, n_wt2=32, seq_len=256)
+    res["arch"] = arch
+    save_json(args.out, res)
+
+    q4_path = quant_paths["Q4_K_M"]
+    abort_cal = os.path.join(WORK, "e8_abort_cal_10a.bin")
+
+    base_env = dict(os.environ)
+    base_env["OMP_WAIT_POLICY"] = "ACTIVE"
+    base_env["OMP_PROC_BIND"] = "true"
+    base_env["OMP_PLACES"] = "cores"
+
+    def e8_arch_args() -> List[str]:
+        return [
+            "--gguf", q4_path, "--tokens", tok_16k, "--cal-tokens", cal_2k,
+            "--layers", str(arch["L"]), "--d", str(arch["d"]), "--ff", str(arch["ff"]),
+            "--heads", str(arch["heads"]), "--kv", str(arch["kv"]), "--hd", str(arch["hd"]),
+            "--rot", str(arch["rot"]), "--vocab", str(arch["vocab"]),
+            "--eps", str(arch["eps"]), "--theta", str(arch["theta"]),
+        ]
+
+    # Pre-calibrate abort file once (disjoint C4+WT2 train)
+    log("Pre-calibrating e8 abort thresholds on disjoint 2048-tok train set...")
+    rc, out_cal = sh(
+        pin_prefix + [bins["e8"]] + e8_arch_args() + [
+            "--task", "bench", "--mode", "skipdown", "--head", "dense",
+            "--abort", "0.5", "--abort-cal-tokens", cal_2k, "--abort-cal-n", "2048", "--abort-save", abort_cal,
+            "--threads", str(n_eff), "--n-prompt", "8", "--n-gen", "4", "--pf", "4",
+        ], 600, env=base_env,
+    )
+    assert rc == 0, out_cal[-1500:]
+
+    # Calibrate head_c, head_b for two2 and two1 once so speed benches skip calibration overhead
+    head_cal: Dict[str, Tuple[float, float]] = {}
+    for hmode in ("two2", "two1"):
+        rc, oh = sh(
+            pin_prefix + [bins["e8"]] + e8_arch_args() + [
+                "--task", "bench", "--mode", "skipdown", "--head", hmode,
+                "--cand-frac", "0.02" if hmode == "two2" else "0.20", "--cal-n", "64",
+                "--threads", str(n_eff), "--n-prompt", "8", "--n-gen", "4", "--pf", "4",
+            ], 600, env=base_env,
+        )
+        assert rc == 0, oh[-1200:]
+        m = re.search(r"ENGINE head selfcheck=ok bpw=\d+ c=([\-0-9.eE]+) b=([\-0-9.eE]+)", oh)
+        assert m, oh[-1200:]
+        head_cal[hmode] = (float(m.group(1)), float(m.group(2)))
+        log(f"  head {hmode} cal: c={head_cal[hmode][0]:.5f} b={head_cal[hmode][1]:.5f}")
+
+    # ---------------- PART 1: EQUAL-FOOTING CPU SPEED BENCHMARK ---------------- #
+    log("=== PART 1: STRICT EQUAL-FOOTING CPU SPEED (IDENTICAL TASKSET + CONTEXT DEPTH) ===")
+
+    def run_lbench(model_p: str, t: int, d_depth: int, n_gen: int, reps: int = 3) -> float:
+        cmd = pin_prefix + [
+            bins["bench"], "-m", model_p, "-t", str(t),
+            "-p", "0", "-n", str(n_gen), "-d", str(d_depth), "-r", str(reps), "-o", "json",
+        ]
+        rc, out = sh(cmd, 600, env=base_env)
+        assert rc == 0, (cmd, out[-600:])
+        rows = parse_bench(out)
+        assert rows, out[-600:]
+        return float(rows[-1]["avg_ts"])
+
+    def run_e8_bench(t: int, n_prompt: int, n_gen: int, extra: List[str]) -> Dict[str, Any]:
+        cmd = pin_prefix + [bins["e8"]] + e8_arch_args() + [
+            "--task", "bench", "--threads", str(t),
+            "--n-prompt", str(n_prompt), "--n-gen", str(n_gen), "--pf", "4",
+        ] + extra
+        rc, out = sh(cmd, 600, env=base_env)
+        assert rc == 0, out[-1200:]
+        for ln in reversed(out.splitlines()):
+            if ln.startswith("ENGINE_BENCH "):
+                return parse_kv(ln)
+        raise RuntimeError(out[-1200:])
+
+    # A. Single-thread t=1 (STRICTLY EQUAL context: -d 8 -p 0 -n 32 vs --n-prompt 8 --n-gen 32!)
+    t1_res: Dict[str, Any] = {}
+    t1_res["llama_Minitron_Q4KM_d8"] = round(run_lbench(q4_path, 1, 8, 32, reps=3), 3)
+    for pname, ppath in peer_paths.items():
+        t1_res[f"llama_{pname}_d8"] = round(run_lbench(ppath, 1, 8, 32, reps=3), 3)
+    for ename, extra in [
+        ("e8_dense_d8", ["--mode", "dense", "--head", "dense"]),
+        ("e8_skipdown_d8", ["--mode", "skipdown", "--head", "dense"]),
+        ("e8_skip_two2_2pct_d8", ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                  "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_2pct_d8", ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                  "--abort", "0.5", "--abort-load", abort_cal,
+                                  "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+    ]:
+        runs = [run_e8_bench(1, 8, 32, extra) for _ in range(3)]
+        med_tps = round(statistics.median([r["tok_per_s"] for r in runs]), 3)
+        t1_res[ename] = {"median_tok_s": med_tps, "runs": runs}
+    log("t=1 EQUAL-DEPTH (d=8, n=32): " + json.dumps({k: (v["median_tok_s"] if isinstance(v, dict) else v) for k, v in t1_res.items()}))
+    res["part1_cpu_t1_equal_d8"] = t1_res
+
+    # B. Multi-thread t=n_eff (6 alternating rounds, STRICTLY EQUAL taskset + context d=64, n=64!)
+    mt_rounds: Dict[str, List[float]] = {
+        "llama_Minitron_Q4KM_d64": [],
+        "llama_Minitron_Q4KM_d0": [],
+        "llama_Qwen2.5-3B-Q4KM_d64": [],
+        "llama_Llama-3.2-3B-Inst-Q4KM_d64": [],
+        "e8_dense_d64": [],
+        "e8_skip_two2_2pct_d64": [],
+        "e8_full_two2_2pct_d64": [],
+        "e8_full_two2_4pct_d64": [],
+        "e8_full_two2_2pct_d0": [],
+    }
+    e8_details: Dict[str, List[Dict[str, Any]]] = {k: [] for k in mt_rounds if k.startswith("e8_")}
+
+    e8_configs = [
+        ("e8_dense_d64", 64, ["--mode", "dense", "--head", "dense"]),
+        ("e8_skip_two2_2pct_d64", 64, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                       "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_2pct_d64", 64, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                       "--abort", "0.5", "--abort-load", abort_cal,
+                                       "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_4pct_d64", 64, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.04",
+                                       "--abort", "0.5", "--abort-load", abort_cal,
+                                       "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_2pct_d0", 0, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                     "--abort", "0.5", "--abort-load", abort_cal,
+                                     "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+    ]
+
+    for rnd in range(6):
+        mt_rounds["llama_Minitron_Q4KM_d64"].append(run_lbench(q4_path, n_eff, 64, 64, reps=1))
+        mt_rounds["llama_Minitron_Q4KM_d0"].append(run_lbench(q4_path, n_eff, 0, 64, reps=1))
+        mt_rounds["llama_Qwen2.5-3B-Q4KM_d64"].append(run_lbench(peer_paths["Qwen2.5-3B-Q4_K_M"], n_eff, 64, 64, reps=1))
+        mt_rounds["llama_Llama-3.2-3B-Inst-Q4KM_d64"].append(run_lbench(peer_paths["Llama-3.2-3B-Inst-Q4_K_M"], n_eff, 64, 64, reps=1))
+        for ename, nprompt, extra in e8_configs:
+            d = run_e8_bench(n_eff, nprompt, 64, extra)
+            mt_rounds[ename].append(float(d["tok_per_s"]))
+            e8_details[ename].append(d)
+        log(f"  Round {rnd+1}/6: llama_M4B_d64={mt_rounds['llama_Minitron_Q4KM_d64'][-1]:.2f} "
+            f"e8_dense={mt_rounds['e8_dense_d64'][-1]:.2f} e8_skip2={mt_rounds['e8_skip_two2_2pct_d64'][-1]:.2f} "
+            f"e8_full2={mt_rounds['e8_full_two2_2pct_d64'][-1]:.2f} | "
+            f"Qwen3B={mt_rounds['llama_Qwen2.5-3B-Q4KM_d64'][-1]:.2f} Llama3B={mt_rounds['llama_Llama-3.2-3B-Inst-Q4KM_d64'][-1]:.2f}")
+
+    # Also measure llama-bench across all 7 Minitron GGUF quants (3 reps, equal taskset, d=64!)
+    quant_speed: Dict[str, float] = {}
+    for qname, _ in QUANT_GGUFS:
+        quant_speed[qname] = round(run_lbench(quant_paths[qname], n_eff, 64, 64, reps=3), 3)
+    log("Quant ladder llama-bench (d=64): " + json.dumps(quant_speed))
+
+    mt_summary = {k: {"median_tok_s": round(statistics.median(v), 3), "rounds": [round(x, 3) for x in v]} for k, v in mt_rounds.items()}
+    res["part1_cpu_mt_equal_d64"] = {
+        "threads": n_eff,
+        "summary": mt_summary,
+        "quant_ladder_tok_s_d64": quant_speed,
+        "e8_phase_medians": {
+            k: {ph: round(statistics.median([r[ph] for r in rows]), 3) for ph in ("ms_per_tok", "ms_proj", "ms_attn", "ms_ffn_up", "ms_ffn_down", "ms_head", "ms_other") if ph in rows[0]}
+            for k, rows in e8_details.items()
+        },
+    }
+    save_json(args.out, res)
+
+    # ---------------- PART 2: 16,384-TOKEN MIXED NLL + QUANTIZATION PARETO CURVE ---------------- #
+    log("=== PART 2: 16,384-TOKEN MIXED (32 C4 + 32 WT2) NLL — 7 GGUFs + e8 MODES ===")
+    gguf_nlls: Dict[str, List[float]] = {}
+    gguf_pareto: Dict[str, Any] = {}
+    for qname, _ in QUANT_GGUFS:
+        qp = quant_paths[qname]
+        rc, out_n = sh(pin_prefix + [bins["nll"], "--model", qp, "--tokens", tok_16k, "--threads", str(n_eff)], 1200, env=base_env)
+        assert rc == 0, (qname, out_n[-1000:])
+        s_nlls = []
+        for ln in out_n.splitlines():
+            if ln.startswith("LLAMA_SEQ "):
+                s_nlls.append(float(parse_kv(ln)["nll"]))
+        assert len(s_nlls) == 64, (qname, len(s_nlls))
+        gguf_nlls[qname] = s_nlls
+        bm = unified_minitron_bytes_mib(qp, arch)
+        gguf_pareto[qname] = {
+            "mean_nll": round(sum(s_nlls) / len(s_nlls), 6),
+            "c4_mean_nll": round(sum(s_nlls[:32]) / 32.0, 6),
+            "wt2_mean_nll": round(sum(s_nlls[32:]) / 32.0, 6),
+            "tok_s_d64": quant_speed[qname],
+            "bytes": bm,
+            "per_seq_nll": [round(x, 6) for x in s_nlls],
+        }
+        log(f"  [GGUF {qname:6s}] 16k_nll={gguf_pareto[qname]['mean_nll']:.5f} (c4={gguf_pareto[qname]['c4_mean_nll']:.5f} wt2={gguf_pareto[qname]['wt2_mean_nll']:.5f}) "
+            f"read={bm['dense_read_mib']:.1f} MiB tok/s={quant_speed[qname]:.2f}")
+
+    for qname in gguf_pareto:
+        gguf_pareto[qname]["delta_vs_Q8_0"] = paired_stats(gguf_nlls[qname], gguf_nlls["Q8_0"])
+        gguf_pareto[qname]["delta_vs_Q4_K_M"] = paired_stats(gguf_nlls[qname], gguf_nlls["Q4_K_M"])
+
+    # Run e8 CPU binary check on the EXACT SAME 16,384 tokens!
+    e8_nll_modes = [
+        ("e8_dense", "dense", 1.0, ["--mode", "dense", "--head", "dense"]),
+        ("e8_skip_two2_2pct", "two2", 0.02, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                             "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_2pct", "two2", 0.02, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.02",
+                                             "--abort", "0.5", "--abort-load", abort_cal,
+                                             "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+        ("e8_full_two2_4pct", "two2", 0.04, ["--mode", "skipdown", "--head", "two2", "--cand-frac", "0.04",
+                                             "--abort", "0.5", "--abort-load", abort_cal,
+                                             "--head-c", str(head_cal["two2"][0]), "--head-b", str(head_cal["two2"][1])]),
+    ]
+    e8_16k: Dict[str, Any] = {}
+    for mname, hmode, cfrac, extra in e8_nll_modes:
+        log(f"  Running e8 16,384-token check: {mname}...")
+        rc, out_c = sh(
+            pin_prefix + [bins["e8"]] + e8_arch_args() + [
+                "--task", "check", "--threads", str(n_eff), "--pf", "4",
+            ] + extra, 3600, env=base_env,
+        )
+        assert rc == 0, (mname, out_c[-1200:])
+        s_nlls = []
+        chk_kv: Dict[str, Any] = {}
+        for ln in out_c.splitlines():
+            if ln.startswith("ENGINE_SEQ "):
+                s_nlls.append(float(parse_kv(ln)["nll"]))
+            elif ln.startswith("ENGINE_CHECK "):
+                chk_kv = parse_kv(ln)
+        assert len(s_nlls) == 64, (mname, len(s_nlls))
+        lv = float(chk_kv.get("live", 1.0)) if mname != "e8_dense" else 1.0
+        s1 = float(chk_kv.get("s1", 1.0)) if "full" in mname else 1.0
+        actual_cfrac = float(chk_kv.get("cand", arch["vocab"])) / arch["vocab"] if hmode != "dense" else 1.0
+        bm = unified_minitron_bytes_mib(q4_path, arch, live=lv, s1=s1, head_mode=hmode, cand_frac=actual_cfrac)
+        e8_16k[mname] = {
+            "mean_nll": round(sum(s_nlls) / len(s_nlls), 6),
+            "c4_mean_nll": round(sum(s_nlls[:32]) / 32.0, 6),
+            "wt2_mean_nll": round(sum(s_nlls[32:]) / 32.0, 6),
+            "delta_vs_llama_Q4KM": paired_stats(s_nlls, gguf_nlls["Q4_K_M"]),
+            "delta_vs_llama_Q8_0": paired_stats(s_nlls, gguf_nlls["Q8_0"]),
+            "live_ffn": round(lv, 4),
+            "s1_pass": round(s1, 4),
+            "cand_rows": round(float(chk_kv.get("cand", 0.0)), 1),
+            "bytes": bm,
+            "per_seq_nll": [round(x, 6) for x in s_nlls],
+        }
+        log(f"  [e8 {mname:18s}] 16k_nll={e8_16k[mname]['mean_nll']:.5f} "
+            f"(d_Q4KM={e8_16k[mname]['delta_vs_llama_Q4KM']['mean_diff']:+.5f}±{e8_16k[mname]['delta_vs_llama_Q4KM']['se']:.5f}) "
+            f"strict_read={bm['active_read_mib_strict_full_scales']:.1f} MiB ({bm['ratio_vs_dense_strict']:.2f}x) "
+            f"e8_read={bm['active_read_mib_e8_actual_layout']:.1f} MiB ({bm['ratio_vs_dense_e8']:.2f}x)")
+
+    res["part2_16k_pareto"] = {"gguf_ladder": gguf_pareto, "e8_modes": e8_16k}
+    save_json(args.out, res)
+
+    # Free ~24 GB of GGUF files before downloading GPU HF weights for Parts 3 & 4
+    # ARCHIVE: the original deleted the folder of GGUF files here: shutil.rmtree(gguf_dir, ignore_errors=True)
+
+    # ---------------- PART 3 + PART 4 (GPU 6-BENCH + OPT-6.7B 16K) ---------------- #
+    run_gpu_6bench_and_opt67b(args.out, res)
+    log("STAGE 10A COMPLETE!")
+
+
+if __name__ == "__main__":
+    main()
