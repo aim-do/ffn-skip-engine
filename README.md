@@ -2,6 +2,8 @@
 
 *Alexander Kamovich. December 2026.*
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25793570.svg)](https://doi.org/10.5281/zenodo.25793570)
+
 On our Minitron-4B test set, 86% of the feed-forward units were zero. Skipping a column of the second matrix is easy once we know its input is zero. The awkward part is finding that out: by then we have already read a whole row of the first matrix.
 
 We tried making that decision from the top bit of each stored weight code. Only 23% of the rows then needed a full read. On one of our three CPUs we would still leave the feature off.
@@ -157,5 +159,7 @@ This recomputes the speeds, losses, phase times and byte estimates of this note 
 - **The baseline moves too.** On the first server llama.cpp was measured twice on the same file in one session: 32.7 and 35.3 tokens per second.
 
 Licence: MIT. `ggml` is a separate MIT-licensed library and is not copied here.
+
+*Archived at Zenodo. Version 0.1: [doi:10.5281/zenodo.25793571](https://doi.org/10.5281/zenodo.25793571). All versions: [doi:10.5281/zenodo.25793570](https://doi.org/10.5281/zenodo.25793570).*
 
 *Written with AI coding assistants (Claude, Codex, Gemini): they wrote the engine, ran the experiments and drafted this text under the author's direction. The author is responsible for the claims.*

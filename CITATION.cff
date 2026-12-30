@@ -6,6 +6,7 @@ authors:
   - family-names: Kamovich
     given-names: Alexander
 version: "0.1"
+doi: 10.5281/zenodo.25793570
 license: MIT
 repository-code: "https://github.com/aim-do/ffn-skip-engine"
 url: "https://github.com/aim-do/ffn-skip-engine"
