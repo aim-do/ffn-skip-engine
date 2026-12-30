@@ -1,6 +1,6 @@
 # How early can we skip a feed-forward row?
 
-*Aliaksandr Kamovich, Ultimamind SRL. December 2026.*
+*Alexander Kamovich. December 2026.*
 
 On our Minitron-4B test set, 86% of the feed-forward units were zero. Skipping a column of the second matrix is easy once we know its input is zero. The awkward part is finding that out: by then we have already read a whole row of the first matrix.
 

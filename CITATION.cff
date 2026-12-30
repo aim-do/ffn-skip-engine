@@ -4,8 +4,7 @@ title: "How early can we skip a feed-forward row? A CPU engine for squared-ReLU 
 type: software
 authors:
   - family-names: Kamovich
-    given-names: Aliaksandr
-    affiliation: Ultimamind SRL
+    given-names: Alexander
 version: "1.0"
 license: MIT
 repository-code: "https://github.com/aim-do/ffn-skip-engine"
