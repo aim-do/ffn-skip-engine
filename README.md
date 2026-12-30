@@ -10,6 +10,8 @@ We tried making that decision from the top bit of each stored weight code. Only 
 
 This repository holds the engine and its measurements. The engine is a CPU decoder for models whose feed-forward layers use a squared ReLU, stored as Q4_K GGUF; it was measured on Minitron-4B-Base. A companion note looks at the key–value cache of a looped model: [How much of its history does a looped model need?](https://github.com/aim-do/recurloop-inference-audit/blob/main/docs/recurloop.md) Neither needs the other.
 
+A by-product of the same project is an open pull request to llama.cpp, [#35550](https://github.com/ggml-org/llama.cpp/pull/35550), which speeds up flash attention on x86 CPUs for batches of 2 to 63 tokens. The engine was measured without it.
+
 ## The rule
 
 A feed-forward layer computes `u = W_up · x`, then `a = max(u, 0)²`, then `y = W_down · a`. In a Q4_K GGUF file every weight is a 4-bit code with a scale and an offset per block.
